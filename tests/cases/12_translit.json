@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-"
+  ],
+  "stdin": "translit(`abc', `a', `A')\n",
+  "expect_exit": 0,
+  "expect_stdout": "Abc\n"
+}

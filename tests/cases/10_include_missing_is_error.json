@@ -1,0 +1,7 @@
+{
+  "args": [
+    "-"
+  ],
+  "stdin": "include(`missing-file-xyz')\n",
+  "expect_exit": 1
+}

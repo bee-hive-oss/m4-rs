@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--version"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "m4 (GNU M4) 1.4.21",
+    "License GPLv3+"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-"
+  ],
+  "stdin": "incr(41)\n",
+  "expect_exit": 0,
+  "expect_stdout": "42\n"
+}

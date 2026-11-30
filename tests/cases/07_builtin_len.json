@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-"
+  ],
+  "stdin": "len(`abcd')\n",
+  "expect_exit": 0,
+  "expect_stdout": "4\n"
+}

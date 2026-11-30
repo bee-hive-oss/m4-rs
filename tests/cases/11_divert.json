@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-"
+  ],
+  "stdin": "divert(-1)hidden\ndivert(0)ok\n",
+  "expect_exit": 0,
+  "expect_stdout": "ok\n"
+}

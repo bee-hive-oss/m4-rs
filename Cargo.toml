@@ -1,0 +1,11 @@
+[package]
+name = "m4"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Faithful Rust port of GNU M4 1.4.21"
+publish = false
+
+[[bin]]
+name = "m4"
+path = "src/main.rs"

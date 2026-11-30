@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-"
+  ],
+  "stdin": "define(`x', `y')dnl\nx\n",
+  "expect_exit": 0,
+  "expect_stdout": "y\n"
+}

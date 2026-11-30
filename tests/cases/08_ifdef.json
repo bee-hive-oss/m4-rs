@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-"
+  ],
+  "stdin": "ifdef(`nope', `Y', `N')\n",
+  "expect_exit": 0,
+  "expect_stdout": "N\n"
+}
