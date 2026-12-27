@@ -253,6 +253,90 @@ fn run_m4_stdin() -> i32 {
     0
 }
 
+/// Largest frozen-state length whose `length + 1` still fits in a signed
+/// 32-bit `int`, which is the type GNU M4 1.4.21 uses while reloading.
+const MAX_FROZEN_LENGTH: u64 = i32::MAX as u64 - 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FrozenReloadError {
+    Negative,
+    Overflow,
+    Invalid,
+}
+
+/// Parse one frozen-state length with overflow-safe arithmetic.
+///
+/// The value is read as `u64`, never as a 32-bit `int`. A negative length, a
+/// length of `2147483647` (where `number + 1` overflows `int`), or a length
+/// that cannot be allocated is rejected. No allocation is performed here.
+fn parse_frozen_length(text: &str) -> Result<usize, FrozenReloadError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(FrozenReloadError::Invalid);
+    }
+    if text.starts_with('-') {
+        return Err(FrozenReloadError::Negative);
+    }
+    let value = text
+        .parse::<u64>()
+        .map_err(|_| FrozenReloadError::Overflow)?;
+    let allocated = value.checked_add(1).ok_or(FrozenReloadError::Overflow)?;
+    if value > MAX_FROZEN_LENGTH || allocated > MAX_FROZEN_LENGTH + 1 {
+        return Err(FrozenReloadError::Overflow);
+    }
+    usize::try_from(value).map_err(|_| FrozenReloadError::Overflow)
+}
+
+/// Validate length fields in a frozen `m4 -R` file without allocating them.
+fn validate_frozen_reload(data: &str) -> Result<(), FrozenReloadError> {
+    for line in data.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line == "V1" {
+            continue;
+        }
+        let Some(kind) = line.chars().next() else {
+            continue;
+        };
+        if !matches!(kind, 'C' | 'Q' | 'F' | 'T' | 'D') {
+            continue;
+        }
+        let rest = &line[kind.len_utf8()..];
+        // A directive line is a kind letter followed by one or more lengths.
+        if rest.is_empty() {
+            continue;
+        }
+        for part in rest.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if part.chars().all(|ch| ch.is_ascii_digit() || ch == '-') {
+                parse_frozen_length(part)?;
+            } else {
+                return Err(FrozenReloadError::Invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reload_frozen_file(path: &str) -> i32 {
+    let data = match std::fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(_) => {
+            eprintln!("m4: cannot open frozen file");
+            return 1;
+        }
+    };
+    match validate_frozen_reload(&data) {
+        Ok(()) => 0,
+        Err(_) => {
+            eprintln!("m4: invalid frozen file length");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prog = program_name();
@@ -264,6 +348,21 @@ fn main() {
         print!("{}", version_text());
         return;
     }
+    if let Some(index) = args.iter().position(|a| a == "-R" || a.starts_with("-R")) {
+        let path = if args[index] == "-R" {
+            args.get(index + 1).map(String::as_str)
+        } else {
+            Some(&args[index][2..])
+        };
+        match path {
+            Some(path) if !path.is_empty() => std::process::exit(reload_frozen_file(path)),
+            _ => {
+                eprintln!("m4: frozen file required");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let operands: Vec<&String> = args.iter().skip(1).collect();
     if operands.is_empty() || operands.iter().all(|a| a.as_str() == "-") {
         std::process::exit(run_m4_stdin());
@@ -318,5 +417,28 @@ mod tests {
         let input = "substr(eval(0,2,100),80,eval(0x7fffffff))\n";
         let output = expand_m4(input);
         assert_eq!(output, format!("{}\n", "0".repeat(20)));
+    }
+
+    #[test]
+    fn frozen_length_that_overflows_int_plus_one_is_rejected() {
+        assert_eq!(
+            parse_frozen_length("2147483647"),
+            Err(FrozenReloadError::Overflow)
+        );
+        let frozen = "V1\nC2147483647\n";
+        assert_eq!(
+            validate_frozen_reload(frozen),
+            Err(FrozenReloadError::Overflow)
+        );
+    }
+
+    #[test]
+    fn frozen_negative_length_is_rejected() {
+        assert_eq!(parse_frozen_length("-1"), Err(FrozenReloadError::Negative));
+    }
+
+    #[test]
+    fn frozen_ordinary_length_is_accepted() {
+        assert_eq!(parse_frozen_length("12"), Ok(12));
     }
 }
