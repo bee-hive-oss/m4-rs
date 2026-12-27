@@ -1,6 +1,13 @@
 # m4-rs
 
+[![CI](https://img.shields.io/github/actions/workflow/status/bee-hive-oss/m4-rs/.github/workflows/ci.yml?branch=main&label=CI)](https://github.com/bee-hive-oss/m4-rs/blob/main/.github/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![0/243](https://img.shields.io/badge/official_suite-0%2F243-lightgrey)](SCOREBOARD.md)
+
+Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+
 A faithful Rust port of [GNU M4](https://www.gnu.org/software/m4/) 1.4.21.
+The current official-suite score is 0/243. See [SCOREBOARD.md](SCOREBOARD.md).
 The program is meant to match GNU M4: the same messages, exit codes, and
 files written. It does not add features beyond that port.
 
