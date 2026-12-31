@@ -1,10 +1,16 @@
 //! Faithful Rust port of GNU M4 1.4.21.
 //!
-//! This stub handles `--help` and `--version` only. Later commits fill in
-//! option parsing and the rest of the tool.
+//! This stub handles `--help`, `--version`, and standard input that needs no
+//! builtin but `substr` and `eval` of a number. Everything else ends with exit
+//! status 2 instead of wrong output. Later commits fill in the rest of the tool.
 
 fn program_name() -> String {
-    std::env::args().next().unwrap_or_else(|| "m4".to_string())
+    arguments().next().unwrap_or_else(|| "m4".to_string())
+}
+
+/// The command line. A byte that is not UTF-8 is no reason to panic.
+fn arguments() -> impl Iterator<Item = String> {
+    std::env::args_os().map(|arg| arg.to_string_lossy().into_owned())
 }
 
 fn version_text() -> &'static str {
@@ -21,20 +27,19 @@ fn help_text() -> &'static str {
 /// `start + length > avail` can overflow. Indices here are widened to `i128`
 /// before any addition, then clamped to the source string.
 ///
-/// GNU behavior used here: a negative start is treated as 0. An omitted or
-/// negative length returns the suffix from start. A start at or past the end
-/// returns the empty string.
-fn substr(source: &str, start: i64, length: Option<i64>) -> &str {
-    let bytes = source.as_bytes();
-    let avail = bytes.len();
-    let start = if start < 0 { 0usize } else { start as usize };
-    if start >= avail {
-        return "";
+/// GNU behavior used here: an omitted length returns the suffix from start.
+/// A negative start or length, or a start at or past the end, returns the
+/// empty string.
+fn substr(source: &[u8], start: i64, length: Option<i64>) -> &[u8] {
+    let avail = source.len();
+    if start < 0 || start as usize >= avail {
+        return b"";
     }
+    let start = start as usize;
     let remaining = avail - start;
     let take = match length {
         None => remaining,
-        Some(length) if length < 0 => remaining,
+        Some(length) if length < 0 => 0,
         Some(length) => {
             let length = length as u128;
             if length > remaining as u128 {
@@ -46,211 +51,299 @@ fn substr(source: &str, start: i64, length: Option<i64>) -> &str {
     };
     // `start + take` cannot exceed `avail` because `take <= remaining`.
     let end = start + take;
-    std::str::from_utf8(&bytes[start..end]).unwrap_or("")
+    &source[start..end]
 }
 
+/// Why expansion ended early.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// An error in the input: its line, and GNU's message for it.
+    Error(usize, &'static str),
+    /// Something this port cannot do yet.
+    Unsupported(String),
+}
+
+/// GNU 1.4.21 builtins that are recognized only in front of a `(`.
+const NEED_PARENTHESIS: &[&str] = &[
+    "builtin", "decr", "define", "defn", "errprint", "esyscmd", "eval", "format", "ifdef",
+    "ifelse", "include", "incr", "index", "indir", "len", "m4wrap", "maketemp", "mkstemp",
+    "patsubst", "popdef", "pushdef", "regexp", "shift", "sinclude", "substr", "syscmd",
+    "translit", "undefine",
+];
+
+/// GNU 1.4.21 builtins that are recognized anywhere.
+const ALWAYS: &[&str] = &[
+    "__file__", "__gnu__", "__line__", "__program__", "__unix__", "changecom", "changequote",
+    "debugfile", "debugmode", "divert", "divnum", "dnl", "dumpdef", "m4exit", "sysval",
+    "traceoff", "traceon", "undivert",
+];
+
+/// Widest result of `eval`. Two billion zeros would need gigabytes.
+const WIDTH_LIMIT: i64 = 1 << 27;
+
+/// Deepest nesting of calls inside arguments.
+const NESTING_LIMIT: usize = 1024;
+
+/// An integer as GNU reads it: `strtol`, then cut to 32 bits.
 fn parse_m4_int(text: &str) -> Option<i64> {
+    Some(i64::from(text.parse::<i64>().ok()? as i32))
+}
+
+/// One number as `eval` reads it, with GNU's prefixes and 32-bit wraparound.
+fn parse_eval_literal(text: &str) -> Option<i32> {
     let text = text.trim();
-    if text.is_empty() {
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (digits, radix) = if let Some(hex) = text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        (hex, 16)
+    } else if let Some(binary) = text.strip_prefix("0b").or(text.strip_prefix("0B")) {
+        (binary, 2)
+    } else if text.len() > 1 && text.starts_with('0') {
+        (&text[1..], 8)
+    } else {
+        (text, 10)
+    };
+    if digits.starts_with('+') {
         return None;
     }
-    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        return i64::from_str_radix(hex, 16).ok();
-    }
-    text.parse::<i64>().ok()
+    let value = u64::from_str_radix(digits, radix).ok()? as i32;
+    Some(if negative { value.wrapping_neg() } else { value })
 }
 
 /// Minimal `eval` for integer literals, including the radix and width form.
-fn eval_builtin(args: &[String]) -> Option<String> {
-    let value = parse_m4_int(args.first()?)?;
+/// `None` for every expression and for each case where GNU prints a warning.
+fn eval_builtin(args: &[&str]) -> Option<String> {
+    let value = parse_eval_literal(args.first()?)?;
     let radix = match args.get(1) {
-        Some(text) if !text.trim().is_empty() => parse_m4_int(text)?,
-        _ => 10,
+        Some(&"") | None => 10,
+        Some(text) => parse_m4_int(text)?,
     };
-    if !(2..=36).contains(&radix) {
+    let width = args.get(2).map_or(Some(0), |text| parse_m4_int(text))?;
+    if !(2..=36).contains(&radix) || !(0..=WIDTH_LIMIT).contains(&width) || args.len() > 3 {
         return None;
     }
-    let width = match args.get(2) {
-        Some(text) if !text.trim().is_empty() => parse_m4_int(text)?.max(0) as usize,
-        _ => 0,
-    };
-    let negative = value < 0;
     let mut n = value.unsigned_abs();
-    let radix_u = radix as u64;
+    let radix_u = radix as u32;
     let mut digits = Vec::new();
-    if n == 0 {
-        digits.push(b'0');
-    }
-    while n > 0 {
-        let digit = (n % radix_u) as u8;
-        digits.push(if digit < 10 {
-            b'0' + digit
-        } else {
-            b'a' + (digit - 10)
-        });
+    while n > 0 || digits.is_empty() {
+        digits.push(char::from_digit(n % radix_u, radix_u)?);
         n /= radix_u;
     }
-    digits.reverse();
-    let mut rendered = String::new();
-    if negative {
-        rendered.push('-');
+    // Not `{:0>width$}`: `format!` panics for a width above 65535.
+    let zeros = (width as usize).saturating_sub(digits.len());
+    digits.resize(digits.len() + zeros, '0');
+    if value < 0 {
+        digits.push('-');
     }
-    let pad = width.saturating_sub(digits.len());
-    for _ in 0..pad {
-        rendered.push('0');
-    }
-    rendered.push_str(std::str::from_utf8(&digits).ok()?);
-    Some(rendered)
+    Some(digits.iter().rev().collect())
 }
 
-fn split_args(text: &str) -> Vec<String> {
-    if text.trim().is_empty() {
-        return Vec::new();
+/// The result of a supported builtin, or `None` when only GNU can tell.
+fn expand_call(name: &str, args: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if name == "substr" {
+        let number = |i: usize| args.get(i).map(|arg| parse_m4_int(str::from_utf8(arg).ok()?));
+        let length = match number(2) {
+            Some(length) => Some(length?),
+            None => None,
+        };
+        return (args.len() <= 3)
+            .then_some(number(1)??)
+            .map(|start| substr(&args[0], start, length).to_vec());
     }
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0i32;
-    let mut quote = 0i32;
-    let chars = text.chars().peekable();
-    for ch in chars {
-        if ch == '`' {
-            quote += 1;
-            continue;
-        }
-        if ch == '\'' && quote > 0 {
-            quote -= 1;
-            continue;
-        }
-        if quote == 0 {
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth -= 1;
-            } else if ch == ',' && depth == 0 {
-                args.push(current.trim().to_string());
-                current.clear();
-                continue;
-            }
-        }
-        current.push(ch);
-    }
-    args.push(current.trim().to_string());
-    args
+    let args: Option<Vec<&str>> = args.iter().map(|arg| str::from_utf8(arg).ok()).collect();
+    (name == "eval").then(|| eval_builtin(&args?).map(String::into_bytes))?
 }
 
-fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0i32;
-    let mut quote = 0i32;
-    let mut i = open;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'`' {
-            quote += 1;
-        } else if ch == b'\'' && quote > 0 {
-            quote -= 1;
-        } else if quote == 0 {
-            if ch == b'(' {
-                depth += 1;
-            } else if ch == b')' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-        }
-        i += 1;
+enum Token {
+    Byte(u8),
+    /// The inside of a quoted string, or a comment with its newline.
+    Text(Vec<u8>),
+    Word(Vec<u8>),
+}
+
+struct Input<'a> {
+    text: &'a [u8],
+    /// Expansions, which are read again before `text`. Last byte first.
+    pushed: Vec<u8>,
+    line: usize,
+    nesting: usize,
+}
+
+impl Input<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.pushed.last().or(self.text.first()).copied()
     }
-    None
-}
 
-fn eval_argument(text: &str) -> String {
-    expand_m4(text)
-}
-
-fn expand_call(name: &str, args_text: &str) -> Option<String> {
-    let raw_args = split_args(args_text);
-    let args: Vec<String> = raw_args.iter().map(|arg| eval_argument(arg)).collect();
-    match name {
-        "substr" => {
-            let source = args.first().map(String::as_str).unwrap_or("");
-            let start = args.get(1).and_then(|s| parse_m4_int(s)).unwrap_or(0);
-            let length = match args.get(2) {
-                Some(text) if !text.trim().is_empty() => parse_m4_int(text),
-                _ => None,
-            };
-            Some(substr(source, start, length).to_string())
+    fn next(&mut self) -> Option<u8> {
+        if let Some(byte) = self.pushed.pop() {
+            return Some(byte);
         }
-        "eval" => eval_builtin(&args),
-        _ => None,
+        let (&byte, rest) = self.text.split_first()?;
+        self.text = rest;
+        self.line += usize::from(byte == b'\n');
+        Some(byte)
     }
-}
 
-fn expand_m4(input: &str) -> String {
-    let mut out = String::new();
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            i += 1;
-            let mut depth = 1i32;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'`' {
-                    depth += 1;
-                    out.push('`');
-                } else if bytes[i] == b'\'' {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                    out.push('\'');
-                } else {
-                    out.push(bytes[i] as char);
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let name = &input[start..i];
-            if i < bytes.len()
-                && bytes[i] == b'('
-                && (name == "substr" || name == "eval")
-                && let Some(close) = find_matching_paren(input, i)
+    fn token(&mut self) -> Result<Option<Token>, Stop> {
+        let line = self.line;
+        let Some(first) = self.next() else {
+            return Ok(None);
+        };
+        let mut text = Vec::new();
+        if first == b'#' {
+            text.push(first);
+            while text.last() != Some(&b'\n')
+                && let Some(byte) = self.next()
             {
-                let args_text = &input[i + 1..close];
-                if let Some(expanded) = expand_call(name, args_text) {
-                    out.push_str(&expanded);
-                    i = close + 1;
+                text.push(byte);
+            }
+            return Ok(Some(Token::Text(text)));
+        }
+        if first == b'`' {
+            let mut depth = 1;
+            while let Some(byte) = self.next() {
+                match byte {
+                    b'`' => depth += 1,
+                    b'\'' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    return Ok(Some(Token::Text(text)));
+                }
+                text.push(byte);
+            }
+            return Err(Stop::Error(line, "end of file in string"));
+        }
+        if !first.is_ascii_alphabetic() && first != b'_' {
+            return Ok(Some(Token::Byte(first)));
+        }
+        text.push(first);
+        while let Some(byte) = self.peek().filter(|&b| b.is_ascii_alphanumeric() || b == b'_') {
+            text.push(byte);
+            self.next();
+        }
+        Ok(Some(Token::Word(text)))
+    }
+
+    /// Replaces a call to a builtin by its result, which is then read again.
+    /// `false` when `word` is ordinary text.
+    fn call(&mut self, word: &[u8]) -> Result<bool, Stop> {
+        let Ok(name) = str::from_utf8(word) else {
+            return Ok(false);
+        };
+        let open = self.peek() == Some(b'(');
+        if !ALWAYS.contains(&name) && !(open && NEED_PARENTHESIS.contains(&name)) {
+            return Ok(false);
+        }
+        if name != "substr" && name != "eval" {
+            return Err(Stop::Unsupported(format!("`{name}' is not implemented yet")));
+        }
+        if self.nesting == NESTING_LIMIT {
+            return Err(Stop::Unsupported("calls are nested too deeply".to_string()));
+        }
+        self.nesting += 1;
+        let args = self.arguments()?;
+        self.nesting -= 1;
+        let result = expand_call(name, &args).ok_or_else(|| {
+            Stop::Unsupported(format!("this use of `{name}' is not implemented yet"))
+        })?;
+        self.pushed.extend(result.iter().rev());
+        Ok(true)
+    }
+
+    /// Reads `(arg, arg)`. Calls inside an argument are expanded, quoted text is not.
+    fn arguments(&mut self) -> Result<Vec<Vec<u8>>, Stop> {
+        let line = self.line;
+        self.next();
+        let mut args = vec![Vec::new()];
+        let mut depth = 0;
+        // White space in front of an argument does not count.
+        let mut leading = true;
+        while let Some(token) = self.token()? {
+            let arg = args.last_mut().expect("one argument is always there");
+            match token {
+                Token::Byte(b')') if depth == 0 => return Ok(args),
+                Token::Byte(b',') if depth == 0 => {
+                    args.push(Vec::new());
+                    leading = true;
                     continue;
                 }
+                Token::Byte(byte) if leading && matches!(byte, b' ' | b'\t'..=b'\r') => continue,
+                Token::Byte(byte) => {
+                    depth += i32::from(byte == b'(') - i32::from(byte == b')');
+                    arg.push(byte);
+                }
+                Token::Text(text) => arg.extend(text),
+                Token::Word(word) => {
+                    if !self.call(&word)? {
+                        arg.extend(word);
+                    }
+                }
             }
-            out.push_str(name);
-            continue;
+            leading = false;
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        Err(Stop::Error(line, "end of file in argument list"))
     }
-    out
+}
+
+/// Appends the expansion of `text` to `out`, as far as it goes.
+fn expand_into(text: &[u8], out: &mut Vec<u8>) -> Result<(), Stop> {
+    let mut input = Input {
+        text,
+        pushed: Vec::new(),
+        line: 1,
+        nesting: 0,
+    };
+    while let Some(token) = input.token()? {
+        match token {
+            Token::Byte(byte) => out.push(byte),
+            Token::Text(text) => out.extend(text),
+            Token::Word(word) => {
+                if !input.call(&word)? {
+                    out.extend(word);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_m4_stdin() -> i32 {
-    use std::io::{Read, Write};
-    let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
+    use std::io::Read;
+    let mut input = Vec::new();
+    if let Err(err) = std::io::stdin().read_to_end(&mut input) {
+        eprintln!("m4: cannot read standard input: {err}");
         return 1;
     }
-    let output = expand_m4(&input);
-    if std::io::stdout().write_all(output.as_bytes()).is_err() {
+    let mut output = Vec::new();
+    let stop = expand_into(&input, &mut output).err();
+    // Exit 2 and no output, as for options: a copy of the input would look like success.
+    if let Some(Stop::Unsupported(what)) = &stop {
+        eprintln!("m4: {what}");
+        return 2;
+    }
+    let code = write_output(&output);
+    if let Some(Stop::Error(line, message)) = stop {
+        eprintln!("m4:stdin:{line}: ERROR: {message}");
         return 1;
     }
-    0
+    code
+}
+
+/// Writes to standard output and returns the exit status. `print!` would panic
+/// on a full disk or a closed pipe.
+fn write_output(bytes: &[u8]) -> i32 {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("m4: write error: {err}");
+            1
+        }
+    }
 }
 
 /// Largest frozen-state length whose `length + 1` still fits in a signed
@@ -329,7 +422,11 @@ fn reload_frozen_file(path: &str) -> i32 {
         }
     };
     match validate_frozen_reload(&data) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // The lengths are fine, but nothing has been loaded or run.
+            eprintln!("m4: reloading a frozen file is not implemented yet");
+            2
+        }
         Err(_) => {
             eprintln!("m4: invalid frozen file length");
             1
@@ -338,15 +435,14 @@ fn reload_frozen_file(path: &str) -> i32 {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = arguments().collect();
     let prog = program_name();
-    if args.iter().any(|a| a == "--help") {
-        print!("{}", help_text());
-        return;
+    let options = || args.iter().take_while(|a| *a != "--");
+    if options().any(|a| a == "--help") {
+        std::process::exit(write_output(help_text().as_bytes()));
     }
-    if args.iter().any(|a| a == "--version") {
-        print!("{}", version_text());
-        return;
+    if options().any(|a| a == "--version") {
+        std::process::exit(write_output(version_text().as_bytes()));
     }
     if let Some(index) = args.iter().position(|a| a == "-R" || a.starts_with("-R")) {
         let path = if args[index] == "-R" {
@@ -402,21 +498,79 @@ mod tests {
     #[test]
     fn substr_clamps_length_that_would_overflow_signed_int() {
         let source = "0".repeat(100);
-        let got = substr(&source, 80, Some(2147483647));
+        let got = substr(source.as_bytes(), 80, Some(2147483647));
         assert_eq!(got.len(), 20);
-        assert_eq!(got, "0".repeat(20));
+        assert_eq!(got, "0".repeat(20).as_bytes());
     }
 
     #[test]
     fn substr_start_past_end_is_empty() {
-        assert_eq!(substr("short", 80, Some(2147483647)), "");
+        assert_eq!(substr(b"short", 80, Some(2147483647)), b"");
+    }
+
+    #[test]
+    fn substr_with_a_negative_number_is_empty() {
+        assert_eq!(substr(b"short", -1, None), b"");
+        assert_eq!(substr(b"short", 0, Some(-1)), b"");
+    }
+
+    fn expand(input: impl AsRef<[u8]>) -> Result<Vec<u8>, Stop> {
+        let mut out = Vec::new();
+        expand_into(input.as_ref(), &mut out).map(|()| out)
+    }
+
+    #[test]
+    fn plain_text_keeps_every_byte() {
+        for text in [&b"Gr\xc3\xbc\xc3\x9fe\n"[..], b"a\xffb", b"it's (, ) define eval\n"] {
+            assert_eq!(expand(text), Ok(text.to_vec()));
+        }
+        assert_eq!(expand("# don't, define(a)\n`x'"), Ok(b"# don't, define(a)\nx".to_vec()));
+    }
+
+    #[test]
+    fn unimplemented_builtins_are_refused() {
+        for text in ["define(`x', `y')x", "a dnl b", "eval(1+2)", "eval(1,1)", "substr(a, b)"] {
+            assert!(matches!(expand(text), Err(Stop::Unsupported(_))), "{text}");
+        }
+        assert!(matches!(expand("eval(1,10,2147483647)"), Err(Stop::Unsupported(_))));
+        let deep = "eval(".repeat(100_000);
+        assert!(matches!(expand(deep), Err(Stop::Unsupported(_))));
+    }
+
+    #[test]
+    fn unfinished_input_is_an_error() {
+        assert_eq!(expand("a\n`b\n"), Err(Stop::Error(2, "end of file in string")));
+        let want = Err(Stop::Error(2, "end of file in argument list"));
+        assert_eq!(expand("a\nsubstr(\nb,"), want);
+    }
+
+    #[test]
+    fn calls_expand_as_in_gnu() {
+        for (text, want) in [
+            ("substr( abc ,1)|", "bc |"),
+            ("substr(`a,b',0,2)", "a,"),
+            ("substr(``eval(3)'',0)", "eval(3)"),
+            ("substr(`xeval(3)',1)", "3"),
+            ("substr(ab`'c,1)d", "bcd"),
+            ("substr(xsubstr(abc,1),1)", "bc"),
+            ("substr(substr(`x ab',1),0)", " ab"),
+            ("substr(abcdef,eval(4294967297),2)", "bc"),
+            ("eval(4294967295) eval(0x80000000) eval(010) eval(0b11)", "-1 -2147483648 8 3"),
+            ("eval(-7,2,8) eval(35,36) eval(0)", "-00000111 z 0"),
+        ] {
+            assert_eq!(expand(text), Ok(want.into()), "{text}");
+        }
+        for width in [65_535, 65_536, 2_000_000] {
+            let got = expand(format!("eval(-7,10,{width})")).unwrap();
+            assert_eq!((got.len(), &got[..2], got.last()), (width + 1, &b"-0"[..], Some(&b'7')));
+        }
     }
 
     #[test]
     fn official_substr_overflow_input_does_not_escape_the_source() {
         let input = "substr(eval(0,2,100),80,eval(0x7fffffff))\n";
-        let output = expand_m4(input);
-        assert_eq!(output, format!("{}\n", "0".repeat(20)));
+        let output = expand(input);
+        assert_eq!(output, Ok(format!("{}\n", "0".repeat(20)).into_bytes()));
     }
 
     #[test]
