@@ -91,7 +91,8 @@ fn parse_m4_int(text: &str) -> Option<i64> {
 
 /// One number as `eval` reads it, with GNU's prefixes and 32-bit wraparound.
 fn parse_eval_literal(text: &str) -> Option<i32> {
-    let text = text.trim();
+    // Not `trim`: it takes Unicode white space, which GNU calls bad input.
+    let text = text.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
     let (negative, text) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -559,6 +560,11 @@ mod tests {
             ("eval(-7,2,8) eval(35,36) eval(0)", "-00000111 z 0"),
         ] {
             assert_eq!(expand(text), Ok(want.into()), "{text}");
+        }
+        // Only the white space of C is skipped, not that of Unicode.
+        assert_eq!(expand("eval(`\t\x0b 1\x0c')"), Ok("1".into()));
+        for text in ["eval(\u{a0}1)", "eval(1\u{85})", "eval(1\u{2003})"] {
+            assert!(matches!(expand(text), Err(Stop::Unsupported(_))), "{text}");
         }
         for width in [65_535, 65_536, 2_000_000] {
             let got = expand(format!("eval(-7,10,{width})")).unwrap();
