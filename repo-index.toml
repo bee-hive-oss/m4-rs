@@ -18,6 +18,7 @@ GNU_SELFCHECK = { total = 243, min = 195 }
 GNU_TESTSUITE = { total = 243, min = 0 }
 
 [site]
-description = "A planned Rust port of GNU M4."
+description = "A Rust port of GNU M4."
 upstream = "GNU M4 1.4.21"
-status = "planned"
+status = "in-progress"
+license = "GPL-3.0-or-later"
