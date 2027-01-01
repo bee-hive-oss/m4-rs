@@ -4,7 +4,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![0/243](https://img.shields.io/badge/official_suite-0%2F243-lightgrey)](SCOREBOARD.md)
 
-Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+Part of [Bee Hive OSS](https://beehiveoss.org).
 
 A faithful Rust port of [GNU M4](https://www.gnu.org/software/m4/) 1.4.21.
 The current official-suite score is 0/243. See [SCOREBOARD.md](SCOREBOARD.md).
